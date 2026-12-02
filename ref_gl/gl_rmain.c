@@ -1073,6 +1073,9 @@ qboolean R_SetMode (void)
 	if ( ( err = GLimp_SetMode( &vid.width, &vid.height, gl_mode->value, fullscreen ) ) == rserr_ok )
 	{
 		gl_state.prev_mode = gl_mode->value;
+		// propagate the resolution to the client's viddef (GLimp doesn't have ri);
+		// without this scr_vrect stays 0x0 and the 3D view never renders.
+		ri.Vid_NewWindow( vid.width, vid.height );
 	}
 	else
 	{
@@ -1341,14 +1344,6 @@ int R_Init( void *hinstance, void *hWnd )
 #endif
 */
 	GL_SetDefaultState();
-
-	/*
-	** draw our stereo patterns
-	*/
-#if 0 // commented out until H3D pays us the money they owe us
-	GL_DrawStereoPattern();
-#endif
-
 	GL_InitImages ();
 	Mod_Init ();
 	R_InitParticleTexture ();

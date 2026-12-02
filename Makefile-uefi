@@ -1,0 +1,106 @@
+# Quake2generic - UEFI (freestanding) software-renderer build.
+#
+# Compiles the engine + software renderer + game + a UEFI port against newlib,
+# using the same freestanding toolchain GPUOS uses. Produces a relocatable object
+# (build/uefi/quake2.o) to link into GPUOS, where the gpuos_* hooks resolve. A
+# standalone ELF (q2.elf, with stub gpuos_* hooks) is built to verify linking.
+#
+#   make -f Makefile-uefi            # compile + relocatable object + verify ELF
+#   make -f Makefile-uefi NEWLIB=... NLLIB=...
+
+# efidroid/newlib: headers + the libc.a/libm.a built for x86_64-none-elf.
+NEWLIB ?= ../newlib/newlib/libc/include
+NLLIB  ?= ../newlib/build-uefi/x86_64-none-elf/newlib
+GCCINC := $(shell gcc -print-file-name=include)
+
+CC     := gcc
+LD     := ld
+BUILD  := build/uefi
+
+# -fPIC: quake2.o links into GPUOS's -shared (PIC) EFI image; non-PIC objects
+# would trigger R_X86_64_32 relocation errors in that link.
+CFLAGS := -ffreestanding -fno-stack-protector -mno-red-zone -fPIC -Ofast \
+          -nostdinc -isystem $(GCCINC) -isystem $(NEWLIB) \
+          -I. -Igame -Iuefi -DC_ONLY -D__QUAKE2_UEFI__ \
+          -Dstricmp=strcasecmp -Dstrnicmp=strncasecmp \
+          -Wno-incompatible-pointer-types -Wno-int-conversion \
+          -Wno-implicit-function-declaration -Wno-builtin-declaration-mismatch
+
+# Engine + software renderer + game (portable), plus curated platform glue:
+#  server (minus the null server), other/ generic helpers (hunk, sys, vid, glob),
+#  loopback net, null sound + cd, and the GPUOS UEFI port + newlib retargeting.
+SRCS := $(wildcard qcommon/*.c) $(wildcard client/*.c) $(wildcard game/*.c) \
+        $(wildcard ref_soft/*.c) \
+        $(filter-out server/sv_null.c,$(wildcard server/*.c)) \
+        other/q_hunk.c other/q_system.c other/vid_lib.c other/vid_menu.c other/glob.c \
+        net/net_loopback.c sound/snddma_null.c null/cd_null.c \
+        uefi/port_soft_uefi.c
+
+# The C-library glue (malloc + syscalls over the GPUOS runtime) is the shared
+# platform libc - provided by GPUOS, not duplicated here. For the standalone
+# verify link we pull GPUOS's copy in; in GPUOS it's already linked.
+GLUE := ../GPUOS/llm/gpuos/newlib_glue.c
+
+OBJS := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
+
+.PHONY: all clean verify gl
+all: $(BUILD)/quake2.o verify
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# Relocatable object to link into GPUOS (gpuos_* + quake2_main stay external).
+$(BUILD)/quake2.o: $(OBJS)
+	$(LD) -r -o $@ $(OBJS)
+	@echo "Linked $(words $(OBJS)) objects -> $@"
+
+# Standalone link to verify the whole thing resolves against newlib. Stub gpuos_*
+# hooks stand in for the GPUOS runtime.
+verify: $(OBJS) uefi/gpuos_stubs.c $(GLUE)
+	$(CC) $(CFLAGS) -c uefi/gpuos_stubs.c -o $(BUILD)/gpuos_stubs.o
+	$(CC) $(CFLAGS) -c $(GLUE) -o $(BUILD)/newlib_glue.o
+	$(CC) -nostdlib -nostartfiles -static -Wl,-e,quake2_main -o $(BUILD)/q2.elf \
+	  $(OBJS) $(BUILD)/newlib_glue.o $(BUILD)/gpuos_stubs.o -L$(NLLIB) -lc -lm -lc -lgcc 2>&1 | \
+	  grep -E "undefined|multiple" || echo "LINK OK: q2.elf resolved (newlib + shared GPUOS glue + stubs)"
+
+# ---- GL variant: ref_gl driven through the GPUOS compute rasterizer (glrast) --
+# Produces build/uefi/quake2-gl.o: engine + ref_gl (minus qgl_system.c; glrast
+# provides QGL_Init + the qgl pointers) + glrast + the UEFI GL port. The nv
+# runtime (nvrm/nvchan/nvmem/nvcompute) and gpuos_* hooks stay EXTERNAL, resolved
+# against GPUOS at the final image link (same as the software quake2.o). glrast
+# needs a freestanding <GL/gl.h> (uefi/GL/gl.h, generated from the system header's
+# GL 1.1 core enums; ref_gl supplies its own extension/renderer tokens).
+GPUOS := ../GPUOS
+NV    := $(GPUOS)/llm/nv
+OGK   := ../open-gpu-kernel-modules
+GL_CFLAGS := $(CFLAGS) -I$(GPUOS)/gl -I$(GPUOS)/llm -I$(NV) \
+  -DGPUOS_RING0 -D_POSIX_C_SOURCE=200809L -D_POSIX_TIMERS -D_POSIX_MONOTONIC_CLOCK \
+  -I$(OGK)/src/common/sdk/nvidia/inc -I$(OGK)/src/common/sdk/nvidia/inc/hw \
+  -I$(OGK)/src/nvidia/arch/nvalloc/unix/include -I$(OGK)/kernel-open/nvidia-uvm \
+  -I$(OGK)/kernel-open/common/inc
+
+GL_SRCS := $(wildcard qcommon/*.c) $(wildcard client/*.c) $(wildcard game/*.c) \
+        $(filter-out ref_gl/qgl_system.c,$(wildcard ref_gl/*.c)) \
+        $(filter-out server/sv_null.c,$(wildcard server/*.c)) \
+        other/q_hunk.c other/q_system.c other/vid_lib.c other/vid_menu.c other/glob.c \
+        net/net_loopback.c sound/snddma_null.c null/cd_null.c \
+        uefi/port_gl_uefi.c uefi/fps_bench.c
+GL_OBJS := $(patsubst %.c,$(BUILD)/gl/%.o,$(GL_SRCS)) $(BUILD)/gl/glrast.o
+
+gl: $(BUILD)/quake2-gl.o
+
+$(BUILD)/gl/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(GL_CFLAGS) -c $< -o $@
+
+$(BUILD)/gl/glrast.o: $(GPUOS)/gl/glrast.c
+	@mkdir -p $(dir $@)
+	$(CC) $(GL_CFLAGS) -c $< -o $@
+
+$(BUILD)/quake2-gl.o: $(GL_OBJS)
+	$(LD) -r -o $@ $(GL_OBJS)
+	@echo "Linked $(words $(GL_OBJS)) objects -> $@ (ref_gl + glrast)"
+
+clean:
+	rm -rf $(BUILD)

@@ -1867,3 +1867,6 @@ void CL_Shutdown(void)
 }
 
 
+
+// Benchmark harness hook: 1 once the client is fully in-game (map loaded, playing).
+int Quake2_InGame(void) { return cls.state == ca_active; }
